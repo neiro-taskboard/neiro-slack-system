@@ -252,6 +252,7 @@ fi
 # ようにするためで、クールダウンの仕組み自体（3600秒・送信成功時の
 # み記録・解消で消去）は両段とも従来通り。警告文にも段を明記する。
 OLDEST_CHECK="/home/hatch/workspace/neiro-slack-system/hooks/scripts/slack-oldest-unprocessed-check.sh"
+OLDEST_COOLDOWN_CHECK="/home/hatch/workspace/neiro-slack-system/hooks/scripts/slack-oldest-warning-cooldown.sh"
 OLDEST_STATE="/home/hatch/hooks/state/oldest-unprocessed-warning.state"
 OLDEST_BOT_STATE="/home/hatch/hooks/state/oldest-unprocessed-warning-bot.state"
 OLDEST_FLAG="/home/hatch/hooks/state/oldest-unprocessed-warning.flag"
@@ -278,19 +279,14 @@ if [ -x "$OLDEST_CHECK" ]; then
       # 解消すれば状態ファイルごと消えるので、次の詰まりではまた最初
       # の1件から出る。古い形式（署名だけ）の状態ファイルは時刻 0 と
       # して読む（＝クールダウンなしで送れる）。
-      OLDEST_PREV_SIG=""
-      OLDEST_PREV_EPOCH=0
-      if [ -f "$OLDEST_TIER_STATE" ]; then
-        read -r OLDEST_PREV_SIG OLDEST_PREV_EPOCH < "$OLDEST_TIER_STATE" || true
-        case "$OLDEST_PREV_EPOCH" in ''|*[!0-9]*) OLDEST_PREV_EPOCH=0 ;; esac
-      fi
+      # クールダウン判定は slack-oldest-warning-cooldown.sh に切り出し
+      # （監査 中-7：watchdog.sh 本体は systemd・Slack・backfill を
+      # 触るため直接テストできず、判定だけを別スクリプトにして
+      # test_slack_oldest_warning_cooldown.py で検証する。判定の
+      # 意味は従来通り。ヘルパーが読めないときは送る側に倒す
+      # （警告の見逃しより重複の方がまし）。
       OLDEST_NOW_EPOCH="$(date +%s)"
-      OLDEST_SEND=0
-      if [ "$OLDEST_PREV_SIG" != "$OLDEST_SIG" ]; then
-        if [ -z "$OLDEST_PREV_SIG" ] || [ $((OLDEST_NOW_EPOCH - OLDEST_PREV_EPOCH)) -ge 3600 ]; then
-          OLDEST_SEND=1
-        fi
-      fi
+      OLDEST_SEND="$("$OLDEST_COOLDOWN_CHECK" "$OLDEST_SIG" "$OLDEST_TIER_STATE" "$OLDEST_NOW_EPOCH" 2>/dev/null || echo 1)"
       if [ "$OLDEST_SEND" = "1" ]; then
         # 処理中の件数も載せる（2026-11-24、Yanayana さんの提案を取り込み）。
         # 処理中が0件ならワーカーが掴んでいない＝止まっている疑いが強く、
