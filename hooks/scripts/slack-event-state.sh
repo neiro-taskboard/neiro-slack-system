@@ -111,8 +111,25 @@ if force and current in ("done", "dead") and status in ("failed", "waiting"):
     # 2026-11-25、waiting 段階化と取り戻し打ち切りの導入に合わせて）。
     rec.pop("wait_wakes", None)
     rec.pop("reclaim_count", None)
+    if status == "waiting":
+        # --force で waiting に戻すときは、古い waiting の時計も捨てる。
+        # first_wait_at が残ると 24h 窓が既に切れており、直後のポーリングで
+        # 即 dead に戻る。next_wake_at／first_wake_at が残ると次の wake・
+        # 取り戻しの窓も既に切れている（2026-12-01、後追いレビュー 743a172）。
+        # pop すればポーラーの初回 waiting 処理が first_wait_at を訂正時刻
+        # （updated_at）から刻み直し、next_wake_at も第1段（2分）から始まる。
+        rec.pop("first_wait_at", None)
+        rec.pop("next_wake_at", None)
+        rec.pop("first_wake_at", None)
     print(f"CORRECTION: {eid} {current} -> {status} (reason: {error})")
 rec["status"] = status
+if status == "waiting":
+    # waiting を記録するときは次回 wake 時刻を消し、ポーラーに刻み直させる。
+    # dispatch 時に刻まれた next_wake_at のままだと、ワーカーの処理時間が
+    # 段階間隔を食い込み、即 re-wake になる（2026-12-01、後追いレビュー 743a172）。
+    # first_wait_at は 24h 窓の起点なので消さない（窓の起点は最初の waiting
+    # 時刻のまま、持ち越しで延びない）。
+    rec.pop("next_wake_at", None)
 rec["updated_at"] = now
 if status == "done":
     # DONE にしたら古いエラーを残さない。Yama さんの指摘（2026-11-12）：

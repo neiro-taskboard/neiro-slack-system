@@ -211,6 +211,73 @@ class DoneGuardTest(unittest.TestCase):
         self.assertNotIn("wait_wakes", rec)
         self.assertNotIn("reclaim_count", rec)
 
+    def test_force_waiting_resets_waiting_clocks(self):
+        # --force で waiting に戻すときは、古い waiting の時計も捨てる
+        # （2026-12-01、後追いレビュー 743a172）。first_wait_at が残ると
+        # 24h 窓が既に切れており、直後のポーリングで即 dead に戻る。
+        path = self.env["SLACK_EVENT_STATE_FILE"]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"event_id": EVENT_ID, "status": "dead",
+                                "attempts": 3, "wait_wakes": 4,
+                                "reclaim_count": 7,
+                                "first_wait_at": "2026-11-24T00:00:00+00:00",
+                                "next_wake_at": "2026-11-24T01:00:00+00:00",
+                                "first_wake_at": "2026-11-24T00:00:00+00:00",
+                                "updated_at": "2026-11-25T00:00:00+00:00"},
+                               ensure_ascii=False) + "\n")
+        self.mark("waiting", "reopening by hand", force=True)
+        rec = self.load_state()[EVENT_ID]
+        self.assertEqual(rec["status"], "waiting")
+        self.assertNotIn("first_wait_at", rec)
+        self.assertNotIn("next_wake_at", rec)
+        self.assertNotIn("first_wake_at", rec)
+        self.assertNotIn("wait_wakes", rec)
+        self.assertNotIn("reclaim_count", rec)
+
+    def test_force_failed_keeps_waiting_clocks(self):
+        # --force で failed にするときは waiting の時計に触らない
+        # （24h 窓は waiting 専用のため。failed 経路の first_wake_at は
+        # 起動猶予に使うが、古いままだと猶予が切れて即リトライになる＝
+        # 人間の再投入としてはむしろ意図通り）。
+        path = self.env["SLACK_EVENT_STATE_FILE"]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"event_id": EVENT_ID, "status": "dead",
+                                "attempts": 3,
+                                "first_wait_at": "2026-11-24T00:00:00+00:00",
+                                "next_wake_at": "2026-11-24T01:00:00+00:00",
+                                "first_wake_at": "2026-11-24T00:00:00+00:00",
+                                "updated_at": "2026-11-25T00:00:00+00:00"},
+                               ensure_ascii=False) + "\n")
+        self.mark("failed", "reopening by hand", force=True)
+        rec = self.load_state()[EVENT_ID]
+        self.assertEqual(rec["status"], "failed")
+        self.assertEqual(rec.get("first_wait_at"),
+                         "2026-11-24T00:00:00+00:00")
+        self.assertEqual(rec.get("next_wake_at"),
+                         "2026-11-24T01:00:00+00:00")
+        self.assertEqual(rec.get("first_wake_at"),
+                         "2026-11-24T00:00:00+00:00")
+
+    def test_waiting_mark_clears_next_wake_only(self):
+        # waiting を記録するときは次回 wake 時刻を消し、ポーラーに刻み直させる
+        # （2026-12-01、後追いレビュー 743a172）。dispatch 時に刻まれた
+        # next_wake_at のままだと、ワーカーの処理時間が段階間隔を食い込み、
+        # 即 re-wake になる。first_wait_at は 24h 窓の起点なので消さない。
+        path = self.env["SLACK_EVENT_STATE_FILE"]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"event_id": EVENT_ID, "status": "processing",
+                                "attempts": 1,
+                                "first_wait_at": "2026-11-25T00:00:00+00:00",
+                                "next_wake_at": "2026-11-25T00:02:00+00:00",
+                                "updated_at": "2026-11-25T00:00:00+00:00"},
+                               ensure_ascii=False) + "\n")
+        self.mark("waiting", "pre-check unverifiable")
+        rec = self.load_state()[EVENT_ID]
+        self.assertEqual(rec["status"], "waiting")
+        self.assertNotIn("next_wake_at", rec)
+        self.assertEqual(rec.get("first_wait_at"),
+                         "2026-11-25T00:00:00+00:00")
+
     def test_rejected_log_failure_does_not_break_mark(self):
         self.mark("done")
         # Point the log at a directory: the append must fail open.

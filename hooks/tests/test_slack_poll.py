@@ -76,6 +76,10 @@ Covered:
      inbox event has a bot_id, "human" otherwise (missing or empty
      bot_id included) — for the oldest-unprocessed check's two-tier
      thresholds.
+ 22. --force re-injection (2026-12-01, 後追いレビュー 743a172): a waiting
+     record whose old clocks were cleared by --force restarts its 24h
+     window from the correction time and schedules stage 1 (2m), instead
+     of going dead at once on the stale first_wait_at.
 """
 import json
 import os
@@ -867,6 +871,32 @@ def test_waiting_staged_intervals():
           3400 <= d3 <= 3700, d3)
 
 
+def test_force_reinjected_waiting_restarts_window():
+    # --force 直後の waiting（2026-12-01、後追いレビュー 743a172）：
+    # 古い時計が消えているので、ポーラーは訂正時刻（updated_at）を窓の
+    # 起点にして第1段（2分）から刻み直す。古い first_wait_at（25時間前）
+    # が残っていたら即 dead になっていた。
+    env = Env()
+    ev = make_event()
+    now = datetime.now(timezone.utc)
+    env.write_inbox([ev])
+    env.write_state([{"event_id": eid(ev), "status": "waiting", "attempts": 3,
+                      "updated_at": now_iso(now),
+                      "last_error": "reopening by hand"}])
+    out = env.run()
+    check("force-reinjected waiting -> silent (not dead)",
+          out["decision"] == "silent", out)
+    rec = env.read_state()[eid(ev)]
+    check("force-reinjected waiting -> status stays waiting",
+          rec.get("status") == "waiting", rec)
+    check("force-reinjected waiting -> first_wait_at restamped "
+          "from correction time",
+          rec.get("first_wait_at") == now_iso(now), rec)
+    d1 = _secs_until(rec["next_wake_at"])
+    check("force-reinjected waiting -> next wake in ~120s (stage 1)",
+          100 <= d1 <= 140, d1)
+
+
 def test_reclaim_cutoff_and_backoff():
     # 取り戻しの打ち切り（2026-11-25、Yama方式）：first_wake から3時間を
     # 過ぎたものと、回数上限（10回）に達したものは取り戻さない。間隔は
@@ -1030,6 +1060,7 @@ def main():
              test_fastpath_reclaim_keeps_resend_note,
              test_stale_retry_keeps_resend_note,
              test_waiting_staged_intervals,
+             test_force_reinjected_waiting_restarts_window,
              test_reclaim_cutoff_and_backoff,
              test_wake_truncates_long_event_text,
              test_wake_total_text_budget_trims_oldest,
