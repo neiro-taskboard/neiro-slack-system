@@ -262,6 +262,17 @@ if [ -x "$OLDEST_CHECK" ]; then
   else
     OLDEST_FIELDS="$(printf '%s' "$OLDEST_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("oldest_event_id") or "") + "|" + str(d.get("oldest_age_secs") or "") + "|" + str(d.get("unprocessed_count") or "") + "|" + str(d.get("oldest_threshold_secs") or 180) + "|" + str(d.get("processing_count") or 0) + "|" + str(d.get("oldest_author_kind") or "human"))' 2>/dev/null)"
     IFS='|' read -r OLDEST_ID OLDEST_AGE OLDEST_COUNT OLDEST_THRESH OLDEST_PROCESSING OLDEST_KIND <<< "$OLDEST_FIELDS"
+    # 段別の状態ファイル消去（865c873 ブロッカー、2026-12-01）：
+    # 警告対象が副（ボット）のとき、主（人間）には警告候補がない。
+    # 主は優先されるので、主の候補があれば必ず主が選ばれる。
+    # 前に警告した主のイベントは done／dead 済み（年齢は単調増加）のため、
+    # 主の状態ファイルをここで消してよい。消さないと、次に主で新しい詰まりが
+    # 起きたときに最大 3600 秒だけ警告が抑えられる。
+    # 逆に警告対象が主のときは、副の候補の有無が JSON から分からないため
+    # 副の状態ファイルは触らない（保守側に倒す）。
+    if [ "$OLDEST_KIND" = "bot" ]; then
+      rm -f "$OLDEST_STATE"
+    fi
     if [ -n "$OLDEST_ID" ]; then
       printf '%s' "$OLDEST_ID" > "$OLDEST_FLAG"
       # 段別のクールダウン状態ファイル（主は従来のファイル名のまま）。
