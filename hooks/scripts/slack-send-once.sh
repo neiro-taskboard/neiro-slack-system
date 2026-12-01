@@ -537,7 +537,10 @@ reason, channel, thread_ts, path, msg_path, event_id, request_id = sys.argv[1:8]
 try:
     with open(msg_path, encoding='utf-8') as f:
         text = f.read()
-except OSError:
+except (OSError, UnicodeDecodeError):
+    # 非UTF-8の文面でも記録自体は残す（2026-12-01、後追いレビュー c0565be：
+    # UnicodeDecodeError は OSError の子ではないので、OSError だけでは
+    # 捕まらず記録が1行も残らないまま処理が続いていた）。
     text = ''
 rec = {'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'channel': channel,
        'thread_ts': thread_ts or '', 'outcome': 'ambiguous_post_outcome',
@@ -609,7 +612,7 @@ PYEOF
 # 対象外で、文面照合へ進む。
 check_ledger() {
   python3 - "$CHANNEL" "$THREAD_TS" "$TMP_MSG" "$LEDGER_FILE" "$EVENT_ID" "$REQUEST_ID" <<'PYEOF'
-import json, re, sys
+import json, os, re, sys
 channel, thread_ts, msg_path, ledger_path, event_id, request_id = sys.argv[1:7]
 # 再送ヘッダー（新旧どちらの文言でも）で始まる文面は、ヘッダー1行を除いて
 # 比較する（2026-11-14、再送ヘッダーの文言統一。旧文言で送られた再送が
@@ -628,48 +631,71 @@ except (OSError, UnicodeDecodeError):
 try:
     f = open(ledger_path, encoding='utf-8')
 except OSError:
-    sys.exit(1)
+    # 台帳が存在して読めないときは cannot-verify（2）で fail-closed にする。
+    # 存在しないときだけ「なし」（1）で、呼び出し側は通常の履歴照合へ進む
+    # （2026-12-01、後追いレビュー c0565be：従来はどちらも exit 1 で、
+    # 壊れた台帳のときに重複チェックが素通りしていた）。
+    sys.exit(2 if os.path.exists(ledger_path) else 1)
 found = None
-with f:
-    for lineno, line in enumerate(f, 1):
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            # 壊れた行は飛ばすが、黙って飛ばさない。台帳の欠損に気づける
-            # よう stderr へ警告を出す（2026-11-22、Yama さんの指摘を
-            # Yanayana さんが直したのと同じ形。良い行は従来どおり読む）。
-            print('warning: skipping broken ledger line %s:%d: %s'
-                  % (ledger_path, lineno, line[:120].rstrip()),
-                  file=sys.stderr)
-            continue
-        if rec.get('channel') != channel:
-            continue
-        if (rec.get('thread_ts') or '') != (thread_ts or ''):
-            continue
-        if event_id and rec.get('event_id') == event_id:
-            found = rec.get('ts')
-            break
-        if request_id and rec.get('request_id') == request_id:
-            found = rec.get('ts')
-            break
-        # 別のイベントの記録は文面一致の候補から外す（2026-11-15、ヘッダーの 13）。
-        # 記録の印と現在の送信の印が両方あって違う場合だけ外す（印の一致
-        # は上の分岐で既に拾っているので、ここに来るのは違う印か印なし）。
-        # 印のない記録・印のない送信は従来どおり文面で拾う。
-        if event_id or request_id:
-            rec_mark = None
-            if rec.get('event_id'):
-                rec_mark = ('event_id', str(rec['event_id']))
-            elif rec.get('request_id'):
-                rec_mark = ('request_id', str(rec['request_id']))
-            if rec_mark is not None:
-                cur_mark = (('event_id', event_id) if event_id
-                            else ('request_id', request_id))
-                if rec_mark != cur_mark:
-                    continue
-        if _norm(rec.get('text') or '') == target:
-            found = rec.get('ts')
-            break
+try:
+    with f:
+        for lineno, line in enumerate(f, 1):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                # 壊れた行は飛ばすが、黙って飛ばさない。台帳の欠損に気づける
+                # よう stderr へ警告を出す（2026-11-22、Yama さんの指摘を
+                # Yanayana さんが直したのと同じ形。良い行は従来どおり読む）。
+                print('warning: skipping broken ledger line %s:%d: %s'
+                      % (ledger_path, lineno, line[:120].rstrip()),
+                      file=sys.stderr)
+                continue
+            if not isinstance(rec, dict):
+                # dict でない行（JSON配列・文字列など）は rec.get で落ちるので
+                # 飛ばす（2026-12-01、後追いレビュー c0565be）。
+                print('warning: skipping non-dict ledger line %s:%d'
+                      % (ledger_path, lineno), file=sys.stderr)
+                continue
+            if rec.get('channel') != channel:
+                continue
+            if (rec.get('thread_ts') or '') != (thread_ts or ''):
+                continue
+            if event_id and rec.get('event_id') == event_id:
+                found = rec.get('ts')
+                break
+            if request_id and rec.get('request_id') == request_id:
+                found = rec.get('ts')
+                break
+            # 別のイベントの記録は文面一致の候補から外す（2026-11-15、ヘッダーの 13）。
+            # 記録の印と現在の送信の印が両方あって違う場合だけ外す（印の一致
+            # は上の分岐で既に拾っているので、ここに来るのは違う印か印なし）。
+            # 印のない記録・印のない送信は従来どおり文面で拾う。
+            if event_id or request_id:
+                rec_mark = None
+                if rec.get('event_id'):
+                    rec_mark = ('event_id', str(rec['event_id']))
+                elif rec.get('request_id'):
+                    rec_mark = ('request_id', str(rec['request_id']))
+                if rec_mark is not None:
+                    cur_mark = (('event_id', event_id) if event_id
+                                else ('request_id', request_id))
+                    if rec_mark != cur_mark:
+                        continue
+            text = rec.get('text')
+            if text is not None and not isinstance(text, str):
+                # text が文字列でない行は _norm で落ちるので飛ばす
+                # （2026-12-01、後追いレビュー c0565be）。
+                print('warning: skipping non-string-text ledger line %s:%d'
+                      % (ledger_path, lineno), file=sys.stderr)
+                continue
+            if _norm(text or '') == target:
+                found = rec.get('ts')
+                break
+except (OSError, UnicodeDecodeError):
+    # 反復中の読み取り失敗（非UTF-8バイトなど）は cannot-verify（2）。
+    # 行単位の対処では救えないので、台帳全体が読めなかった扱いにする
+    # （2026-12-01、後追いレビュー c0565be）。
+    sys.exit(2)
 if found:
     print(found)
     sys.exit(0)
@@ -701,6 +727,15 @@ try:
     try:
         d = json.loads(raw[i:])
     except Exception:
+        sys.exit(2)
+    # slackcli の --json 出力は {channel_id, message_count, next_oldest,
+    # has_more, messages, users} の形で、Slack API の ok 封筒は無い
+    # （slackcli conversations read --help で確認、2026-12-01）。
+    # そのため ok ではなく messages がリストであることで成功を判定する。
+    # エラー封筒（messages が無い／リストでない）は cannot-verify（2）。
+    # 前例：reconcile-ambiguous.py の read_page も messages が
+    # リストであることを成功条件にしている。
+    if not isinstance(d.get('messages'), list):
         sys.exit(2)
     # 再送ヘッダー（新旧どちらの文言でも）で始まる文面は、ヘッダー1行を除いて
     # 比較する（2026-11-14、再送ヘッダーの文言統一）。
@@ -879,6 +914,15 @@ try:
         d = json.loads(raw[i:])
     except Exception:
         sys.exit(2)
+    # slackcli の --json 出力は {channel_id, message_count, next_oldest,
+    # has_more, messages, users} の形で、Slack API の ok 封筒は無い
+    # （slackcli conversations read --help で確認、2026-12-01）。
+    # そのため ok ではなく messages がリストであることで成功を判定する。
+    # エラー封筒（messages が無い／リストでない）は cannot-verify（2）。
+    # 前例：reconcile-ambiguous.py の read_page も messages が
+    # リストであることを成功条件にしている。
+    if not isinstance(d.get('messages'), list):
+        sys.exit(2)
     _RESEND_HEAD = re.compile(r'^遅れての再送（(?:元の失敗時刻|最初の試行)：\d{4}-\d{2}-\d{2} \d{2}:\d{2} JST）\n(?=.)')
     def _norm_resend(t):
         return _RESEND_HEAD.sub('', t.strip(), count=1)
@@ -946,6 +990,15 @@ try:
     try:
         d = json.loads(raw[i:])
     except Exception:
+        sys.exit(2)
+    # slackcli の --json 出力は {channel_id, message_count, next_oldest,
+    # has_more, messages, users} の形で、Slack API の ok 封筒は無い
+    # （slackcli conversations read --help で確認、2026-12-01）。
+    # そのため ok ではなく messages がリストであることで成功を判定する。
+    # エラー封筒（messages が無い／リストでない）は cannot-verify（2）。
+    # 前例：reconcile-ambiguous.py の read_page も messages が
+    # リストであることを成功条件にしている。
+    if not isinstance(d.get('messages'), list):
         sys.exit(2)
     # 再送ヘッダー（新旧どちらの文言でも）で始まる文面は、ヘッダー1行を除いて
     # 比較する（2026-11-14、再送ヘッダーの文言統一）。
@@ -1033,6 +1086,15 @@ try:
         d = json.loads(raw[i:])
     except Exception:
         sys.exit(2)
+    # slackcli の --json 出力は {channel_id, message_count, next_oldest,
+    # has_more, messages, users} の形で、Slack API の ok 封筒は無い
+    # （slackcli conversations read --help で確認、2026-12-01）。
+    # そのため ok ではなく messages がリストであることで成功を判定する。
+    # エラー封筒（messages が無い／リストでない）は cannot-verify（2）。
+    # 前例：reconcile-ambiguous.py の read_page も messages が
+    # リストであることを成功条件にしている。
+    if not isinstance(d.get('messages'), list):
+        sys.exit(2)
     target = open('$TMP_MSG', encoding='utf-8').read().strip()
     for m in d.get('messages', []):
         if m.get('user') == '$SELF_ID':
@@ -1084,6 +1146,15 @@ try:
     try:
         d = json.loads(raw[i:])
     except Exception:
+        sys.exit(2)
+    # slackcli の --json 出力は {channel_id, message_count, next_oldest,
+    # has_more, messages, users} の形で、Slack API の ok 封筒は無い
+    # （slackcli conversations read --help で確認、2026-12-01）。
+    # そのため ok ではなく messages がリストであることで成功を判定する。
+    # エラー封筒（messages が無い／リストでない）は cannot-verify（2）。
+    # 前例：reconcile-ambiguous.py の read_page も messages が
+    # リストであることを成功条件にしている。
+    if not isinstance(d.get('messages'), list):
         sys.exit(2)
     target = open('$TMP_MSG', encoding='utf-8').read().strip()
     for m in d.get('messages', []):
