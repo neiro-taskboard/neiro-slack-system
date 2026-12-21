@@ -39,6 +39,7 @@ class HeartbeatCheckTest(unittest.TestCase):
         os.chmod(self.stub, os.stat(self.stub).st_mode | stat.S_IEXEC)
         self.heartbeat = os.path.join(self.tmp, "heartbeat.json")
         self.state = os.path.join(self.tmp, "restart.state")
+        self.disc_state = os.path.join(self.tmp, "disconnected.state")
         self.uptime = os.path.join(self.tmp, "uptime")
         with open(self.uptime, "w", encoding="utf-8") as f:
             f.write("100000.00 90000.00\n")  # boot 100000s ago
@@ -46,13 +47,16 @@ class HeartbeatCheckTest(unittest.TestCase):
         with open(self.boot_id, "w", encoding="utf-8") as f:
             f.write("boot-aaa\n")
 
-    def write_heartbeat(self, age_secs):
-        ts = datetime.fromtimestamp(NOW - age_secs, tz=timezone.utc)
+    def write_heartbeat(self, age_secs, workspaces=None, now=NOW):
+        ts = datetime.fromtimestamp(now - age_secs, tz=timezone.utc)
+        hb = {"updated_at": ts.isoformat()}
+        if workspaces is not None:
+            hb["workspaces"] = workspaces
         with open(self.heartbeat, "w", encoding="utf-8") as f:
-            json.dump({"updated_at": ts.isoformat()}, f)
+            json.dump(hb, f)
 
     def run_check(self, active="active", sub="running", start_age_secs=3600,
-                  stub_fail="0", n_restarts="0"):
+                  stub_fail="0", n_restarts="0", now=NOW):
         # start_age_secs: how long ago the main process started.
         start_us = int((100000 - start_age_secs) * 1_000_000)
         env = dict(
@@ -60,9 +64,10 @@ class HeartbeatCheckTest(unittest.TestCase):
             SYSTEMCTL=self.stub,
             HEARTBEAT_PATH=self.heartbeat,
             RESTART_STATE_PATH=self.state,
+            DISCONNECTED_STATE_PATH=self.disc_state,
             UPTIME_PATH=self.uptime,
             BOOT_ID_PATH=self.boot_id,
-            NOW_EPOCH=str(NOW),
+            NOW_EPOCH=str(now),
             STUB_ACTIVE=active, STUB_SUB=sub,
             STUB_START_US=str(start_us), STUB_FAIL=stub_fail,
             STUB_NRESTARTS=n_restarts)
@@ -132,6 +137,39 @@ class HeartbeatCheckTest(unittest.TestCase):
         code, out = self.run_check(active="failed", sub="failed")
         self.assertEqual((code, out["action"]), (1, "warn"))
         self.assertEqual(out["heartbeat_age_secs"], -1)
+
+    def test_fresh_but_disconnected_warns_after_threshold(self):
+        ws = {"T1": "connected", "T2": "disconnected"}
+        self.write_heartbeat(20, workspaces=ws)
+        code, out = self.run_check()
+        self.assertEqual((code, out["action"]), (0, "grace"))
+        # Still disconnected 300s later (heartbeat kept advancing):
+        # age alone would say ok, fresh+connected says warn.
+        self.write_heartbeat(20, workspaces=ws, now=NOW + 300)
+        code, out = self.run_check(now=NOW + 300)
+        self.assertEqual((code, out["action"]), (1, "warn"))
+        self.assertEqual(out["reason"], "fresh-but-disconnected")
+        self.assertEqual(out["disconnected_workspaces"], "T2")
+        self.assertEqual(out["disconnected_since_epoch"], NOW)
+
+    def test_reconnect_clears_disconnected_episode(self):
+        ws = {"T1": "disconnected"}
+        self.write_heartbeat(20, workspaces=ws)
+        self.run_check()
+        self.write_heartbeat(20, workspaces={"T1": "connected"},
+                             now=NOW + 300)
+        code, out = self.run_check(now=NOW + 300)
+        self.assertEqual((code, out["action"]), (0, "ok"))
+        # A later disconnect starts a new episode, not the old one.
+        self.write_heartbeat(20, workspaces=ws, now=NOW + 600)
+        code, out = self.run_check(now=NOW + 600)
+        self.assertEqual(out["action"], "grace")
+        self.assertEqual(out["disconnected_since_epoch"], NOW + 600)
+
+    def test_fresh_all_connected_ok(self):
+        self.write_heartbeat(20, workspaces={"T1": "connected"})
+        code, out = self.run_check()
+        self.assertEqual((code, out["action"]), (0, "ok"))
 
     def test_systemctl_unreadable_cannot_verify(self):
         self.write_heartbeat(600)

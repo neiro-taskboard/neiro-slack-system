@@ -357,8 +357,8 @@ HB_CHECK="/home/hatch/workspace/neiro-slack-system/hooks/scripts/slack-listener-
 HB_WARN_STATE="/home/hatch/hooks/state/listener-heartbeat-warning.state"
 if [ -x "$HB_CHECK" ]; then
   HB_OUT="$("$HB_CHECK" 2>/dev/null)"
-  HB_FIELDS="$(printf '%s' "$HB_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("|".join(str(d.get(k) or "") for k in ("action","active_state","sub_state","exec_main_status","n_restarts","heartbeat_updated_at","heartbeat_age_secs","reason")))' 2>/dev/null)"
-  IFS='|' read -r HB_ACTION HB_ACTIVE HB_SUB HB_STATUS HB_NRESTARTS HB_UPDATED HB_AGE HB_REASON <<< "$HB_FIELDS"
+  HB_FIELDS="$(printf '%s' "$HB_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("|".join(str(d.get(k) or "") for k in ("action","active_state","sub_state","exec_main_status","n_restarts","heartbeat_updated_at","heartbeat_age_secs","reason","disconnected_workspaces","disconnected_since_epoch","disconnected_secs")))' 2>/dev/null)"
+  IFS='|' read -r HB_ACTION HB_ACTIVE HB_SUB HB_STATUS HB_NRESTARTS HB_UPDATED HB_AGE HB_REASON HB_DISC_WS HB_DISC_SINCE HB_DISC_SECS <<< "$HB_FIELDS"
   case "$HB_ACTION" in
     ok|grace)
       rm -f "$HB_WARN_STATE"
@@ -368,7 +368,14 @@ if [ -x "$HB_CHECK" ]; then
         systemctl restart "$SERVICE" 2>/dev/null || true
         echo "listener heartbeat stale while running; restarted once for this episode"
       fi
-      HB_SIG="$(printf '%s|%s|%s' "$HB_UPDATED" "$HB_ACTIVE" "$HB_SUB" | md5sum | cut -d' ' -f1)"
+      # fresh-but-disconnected では heartbeat 時刻が30秒ごとに進むため、
+      # 署名に時刻を使うと周期ごとに変わって1時間クールダウンを素通り
+      # する。切断エピソードの開始時刻＋対象ワークスペースで固定する。
+      if [ "$HB_REASON" = "fresh-but-disconnected" ]; then
+        HB_SIG="$(printf '%s|%s|%s' "$HB_REASON" "$HB_DISC_SINCE" "$HB_DISC_WS" | md5sum | cut -d' ' -f1)"
+      else
+        HB_SIG="$(printf '%s|%s|%s' "$HB_UPDATED" "$HB_ACTIVE" "$HB_SUB" | md5sum | cut -d' ' -f1)"
+      fi
       HB_NOW_EPOCH="$(date +%s)"
       HB_SEND="$("$OLDEST_COOLDOWN_CHECK" "$HB_SIG" "$HB_WARN_STATE" "$HB_NOW_EPOCH" 2>/dev/null || echo 1)"
       if [ "$HB_SEND" = "1" ]; then
@@ -377,7 +384,11 @@ if [ -x "$HB_CHECK" ]; then
         else
           HB_AGE_NOTE="heartbeat が読めません"
         fi
-        HB_MSG="【リスナーheartbeat】${HB_AGE_NOTE}（状態 ${HB_ACTIVE}/${HB_SUB}、ExecMainStatus=${HB_STATUS}、NRestarts=${HB_NRESTARTS}）。リスナーが回復していない可能性があります。滞留警告はリスナー停止中は発火しないため、この警告が検知経路です。"
+        if [ "$HB_REASON" = "fresh-but-disconnected" ]; then
+          HB_MSG="【リスナーheartbeat】heartbeat は fresh（age ${HB_AGE}秒）ですが、ワークスペース ${HB_DISC_WS} が ${HB_DISC_SECS}秒以上 disconnected のままです（状態 ${HB_ACTIVE}/${HB_SUB}）。プロセスは生きていてもソケットが死んでいる可能性があります。再接続は SDK に任せ restart はしていません。"
+        else
+          HB_MSG="【リスナーheartbeat】${HB_AGE_NOTE}（状態 ${HB_ACTIVE}/${HB_SUB}、ExecMainStatus=${HB_STATUS}、NRestarts=${HB_NRESTARTS}）。リスナーが回復していない可能性があります。滞留警告はリスナー停止中は発火しないため、この警告が検知経路です。"
+        fi
         if [ "$HB_ACTION" = "restart" ]; then
           HB_MSG="${HB_MSG} ハングと判定し、この滞留につき1回の restart を実行しました。"
         fi

@@ -14,7 +14,14 @@ watchdog が heartbeat stale で restart を打っても、リスナーが起動
 呼び出し側（watchdog.sh、5分間隔）が行う。
 
 判定（heartbeat は listener.py が30秒ごとに更新）:
-  - age <= STALE_SECS（既定240秒 = 30秒×8）: ok
+  - age <= STALE_SECS（既定240秒 = 30秒×8）かつ全ワークスペース
+    connected: ok（回復判定は fresh＋connected）
+  - age <= STALE_SECS だが disconnected が続く: プロセスは生きて
+    heartbeat を書き続けているのにソケットだけ死んでいる状態で、
+    age だけでは見えない（2026-12-21、Yanayana さんの確認で判明）。
+    初回観測時刻を状態ファイルに記録し、DISCONNECTED_SECS
+    （既定240秒）を超えて続いたら warn のみ（再接続は SDK に任せ、
+    restart は重ねない）。閾値以内は grace。
   - age > STALE_SECS かつサービス起動直後（GRACE_SECS 以内）: grace
     （起動直後は heartbeat がまだ書かれていないことがある）
   - age > STALE_SECS かつ active/running: ハング。同じ stale な
@@ -34,6 +41,7 @@ watchdog が heartbeat stale で restart を打っても、リスナーが起動
 
 環境変数（テスト用）: HEARTBEAT_PATH、SYSTEMCTL、SERVICE、
 HEARTBEAT_STALE_SECS、HEARTBEAT_GRACE_SECS、RESTART_STATE_PATH、
+DISCONNECTED_STATE_PATH、HEARTBEAT_DISCONNECTED_SECS、
 BOOT_ID_PATH、UPTIME_PATH、NOW_EPOCH。
 """
 import json
@@ -52,6 +60,10 @@ GRACE_SECS = int(os.environ.get("HEARTBEAT_GRACE_SECS", "180"))
 RESTART_STATE_PATH = os.environ.get(
     "RESTART_STATE_PATH",
     os.path.expanduser("~/hooks/state/listener-heartbeat-restart.state"))
+DISCONNECTED_STATE_PATH = os.environ.get(
+    "DISCONNECTED_STATE_PATH",
+    os.path.expanduser("~/hooks/state/listener-disconnected.state"))
+DISCONNECTED_SECS = int(os.environ.get("HEARTBEAT_DISCONNECTED_SECS", "240"))
 BOOT_ID_PATH = os.environ.get("BOOT_ID_PATH", "/proc/sys/kernel/random/boot_id")
 UPTIME_PATH = os.environ.get("UPTIME_PATH", "/proc/uptime")
 
@@ -61,8 +73,17 @@ def emit(action, exit_code, **fields):
     return exit_code
 
 
+def now_epoch():
+    return float(os.environ.get("NOW_EPOCH")
+                 or datetime.now(timezone.utc).timestamp())
+
+
 def read_heartbeat():
-    """Return (updated_at_iso, age_secs) or (None, None) if unreadable."""
+    """Return (updated_at_iso, age_secs, workspaces) or (None, None, {}).
+
+    workspaces maps workspace_id -> connected/disconnected as written
+    by listener.py every 30s; absent in old heartbeat files.
+    """
     try:
         with open(HEARTBEAT_PATH, encoding="utf-8") as f:
             hb = json.load(f)
@@ -70,10 +91,51 @@ def read_heartbeat():
         ts = datetime.fromisoformat(updated)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
-        now = float(os.environ.get("NOW_EPOCH") or datetime.now(timezone.utc).timestamp())
-        return updated, int(now - ts.timestamp())
+        workspaces = hb.get("workspaces") or {}
+        if not isinstance(workspaces, dict):
+            workspaces = {}
+        return updated, int(now_epoch() - ts.timestamp()), workspaces
     except Exception:
-        return None, None
+        return None, None, {}
+
+
+def disconnected_episode(disconnected):
+    """Track how long any workspace has stayed disconnected.
+
+    Returns (since_epoch, duration_secs). The first observation is
+    recorded in a state file (keyed by boot_id so a VM replacement
+    does not inherit an old episode); while any workspace remains
+    disconnected the earliest start is kept, even if the set changes.
+    An unwritable state file returns duration 0: warn only on
+    evidence, never on a guess.
+    """
+    now = int(now_epoch())
+    since = None
+    try:
+        with open(DISCONNECTED_STATE_PATH, encoding="utf-8") as f:
+            prev = json.load(f)
+        if prev.get("boot_id") == boot_id():
+            since = int(prev["since_epoch"])
+    except Exception:
+        since = None
+    if since is None or since > now:
+        since = now
+        try:
+            os.makedirs(os.path.dirname(DISCONNECTED_STATE_PATH),
+                        exist_ok=True)
+            with open(DISCONNECTED_STATE_PATH, "w", encoding="utf-8") as f:
+                json.dump({"boot_id": boot_id(), "since_epoch": since,
+                           "workspaces": disconnected}, f)
+        except Exception:
+            return since, 0
+    return since, now - since
+
+
+def clear_disconnected_episode():
+    try:
+        os.remove(DISCONNECTED_STATE_PATH)
+    except Exception:
+        pass
 
 
 def service_state():
@@ -128,7 +190,7 @@ def main():
     state = service_state()
     if state is None:
         return emit("cannot_verify", 3, service=SERVICE)
-    updated_at, age = read_heartbeat()
+    updated_at, age, workspaces = read_heartbeat()
     fields = {
         "service": SERVICE,
         "active_state": state.get("ActiveState", ""),
@@ -140,7 +202,23 @@ def main():
         "stale_secs": STALE_SECS,
     }
     if age is not None and age <= STALE_SECS:
-        return emit("ok", 0, **fields)
+        disconnected = sorted(
+            ws for ws, st in workspaces.items() if st != "connected")
+        if not disconnected:
+            clear_disconnected_episode()
+            return emit("ok", 0, **fields)
+        # Fresh but disconnected: the process lives and keeps writing
+        # heartbeat while a socket is dead. Age alone cannot see it,
+        # so recovery is fresh AND connected, not fresh alone.
+        since, duration = disconnected_episode(disconnected)
+        fields["disconnected_workspaces"] = ",".join(disconnected)
+        fields["disconnected_since_epoch"] = since
+        fields["disconnected_secs"] = duration
+        if duration > DISCONNECTED_SECS:
+            return emit("warn", 1, reason="fresh-but-disconnected",
+                        **fields)
+        return emit("grace", 0, reason="disconnected-within-threshold",
+                    **fields)
 
     # 起動直後の猶予は、heartbeat を書く前の正常な起動を誤報しない
     # ため。ただし activating/auto-restart のクラッシュループでは
