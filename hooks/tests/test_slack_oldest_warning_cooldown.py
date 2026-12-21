@@ -144,6 +144,38 @@ class OldestWarningCooldownTest(unittest.TestCase):
         self.assertEqual(
             self.run_check(SIG_A, remind=3600, escalate=1), "0")
 
+    # 16. Flapping within one episode (all -> partial -> all):
+    # the partial downgrade inside the cooldown does not send, so
+    # the caller (watchdog.sh writes state only on a successful
+    # send) leaves the all-disconnected signature recorded. The
+    # return to all-disconnected is therefore the same signature
+    # again: no immediate escalation, only the 3600s reminder.
+    def test_flap_all_partial_all_no_immediate_resend(self):
+        self.write_state(f"{SIG_B} {NOW}\n")  # all-disconnected sent
+        self.assertEqual(
+            self.run_check(SIG_A, now=NOW + 300, remind=3600,
+                           escalate=0), "0")  # partial: no send
+        self.assertEqual(
+            self.run_check(SIG_B, now=NOW + 600, remind=3600,
+                           escalate=1), "0")  # all again: same sig
+        self.assertEqual(
+            self.run_check(SIG_B, now=NOW + 3600, remind=3600,
+                           escalate=1), "1")  # reminder fires
+
+    # 17. If the partial state itself lasts past the reminder
+    # interval, its warning sends and overwrites the recorded
+    # signature; a later return to all-disconnected is then a
+    # fresh escalation and sends immediately again.
+    def test_flap_after_partial_warning_escalates_again(self):
+        self.write_state(f"{SIG_B} {NOW}\n")  # all-disconnected sent
+        self.assertEqual(
+            self.run_check(SIG_A, now=NOW + 3600, remind=3600,
+                           escalate=0), "1")  # partial warning
+        self.write_state(f"{SIG_A} {NOW + 3600}\n")  # caller records
+        self.assertEqual(
+            self.run_check(SIG_B, now=NOW + 3900, remind=3600,
+                           escalate=1), "1")  # all again: escalate
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
