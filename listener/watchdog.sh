@@ -108,9 +108,17 @@ if ! python3 -m py_compile "$LISTENER_PY" 2>/dev/null; then
   LISTENER_OK=0
 fi
 
+SERVICE_ACTIVE_STATE="$(systemctl show -p ActiveState --value "$SERVICE" 2>/dev/null || echo unknown)"
 if [ "$LISTENER_OK" = "0" ]; then
   echo "service start/restart skipped (listener.py syntax check failed)"
-elif ! systemctl is-active --quiet "$SERVICE"; then
+elif [ "$SERVICE_ACTIVE_STATE" = "activating" ] || [ "$SERVICE_ACTIVE_STATE" = "deactivating" ]; then
+  # activating（auto-restart 含む）は systemd が再起動間隔
+  # （Restart=always / RestartSec=10）を管理している最中。ここで
+  # start を重ね打ちしても回復判定にはならず、「started」と記録
+  # だけが残る（2026-12-21、Yama さんの候補37）。重ね打ちせず、
+  # 非回復は下の heartbeat チェックの警告で可視化する。
+  echo "service $SERVICE_ACTIVE_STATE (systemd managing restart); not stacking start"
+elif [ "$SERVICE_ACTIVE_STATE" != "active" ]; then
   # 検知時の身元記録（2026-11-25、Yanayana さんの実装を取り込み）。
   # リスナー停止を検知した時点で hostname・起動時刻・boot_id ハッシュを
   # events/detection_identity.log へ1行残す。再起動より前に記録するので、
@@ -330,6 +338,59 @@ fi
 # It joins only public channels where the bot's user account is
 # already a member and at least 2 members are present, so default
 # empty channels and private channels are left alone.
+
+# リスナー heartbeat の滞留警告（2026-12-21、Yama さんの候補37を
+# 取り込み）。判定は slack-listener-heartbeat-check.py に切り出し
+# （watchdog.sh 本体は systemd・Slack・backfill を触るため直接
+# テストできない、監査 中-7 と同じ形）。ここでは:
+#   - action=restart（active/running なのに heartbeat 滞留＝ハング、
+#     同じ滞留につき1回だけ判定側が指示）なら restart を実行する。
+#   - action=warn/restart なら Slack へ警告する。滞留警告（PENDING
+#     基準）はリスナー停止中に発火しないため、heartbeat age が
+#     唯一の検知経路になる。警告は API 経由（slack-send-locked.sh）
+#     なのでリスナー停止中でも出せる。
+#   - 重複抑止は最古未処理警告と同じエピソード単位クールダウン
+#     （署名＝heartbeat 時刻＋状態、3600秒、送信成功時のみ記録、
+#     回復で消去）。継続中は1時間ごとのリマインドになる。
+#   - cannot_verify / 読めないときは警告も状態消去もしない。
+HB_CHECK="/home/hatch/workspace/neiro-slack-system/hooks/scripts/slack-listener-heartbeat-check.py"
+HB_WARN_STATE="/home/hatch/hooks/state/listener-heartbeat-warning.state"
+if [ -x "$HB_CHECK" ]; then
+  HB_OUT="$("$HB_CHECK" 2>/dev/null)"
+  HB_FIELDS="$(printf '%s' "$HB_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("|".join(str(d.get(k) or "") for k in ("action","active_state","sub_state","exec_main_status","n_restarts","heartbeat_updated_at","heartbeat_age_secs","reason")))' 2>/dev/null)"
+  IFS='|' read -r HB_ACTION HB_ACTIVE HB_SUB HB_STATUS HB_NRESTARTS HB_UPDATED HB_AGE HB_REASON <<< "$HB_FIELDS"
+  case "$HB_ACTION" in
+    ok|grace)
+      rm -f "$HB_WARN_STATE"
+      ;;
+    restart|warn)
+      if [ "$HB_ACTION" = "restart" ]; then
+        systemctl restart "$SERVICE" 2>/dev/null || true
+        echo "listener heartbeat stale while running; restarted once for this episode"
+      fi
+      HB_SIG="$(printf '%s|%s|%s' "$HB_UPDATED" "$HB_ACTIVE" "$HB_SUB" | md5sum | cut -d' ' -f1)"
+      HB_NOW_EPOCH="$(date +%s)"
+      HB_SEND="$("$OLDEST_COOLDOWN_CHECK" "$HB_SIG" "$HB_WARN_STATE" "$HB_NOW_EPOCH" 2>/dev/null || echo 1)"
+      if [ "$HB_SEND" = "1" ]; then
+        if [ "${HB_AGE:-0}" -ge 0 ] 2>/dev/null; then
+          HB_AGE_NOTE="heartbeat age ${HB_AGE}秒"
+        else
+          HB_AGE_NOTE="heartbeat が読めません"
+        fi
+        HB_MSG="【リスナーheartbeat】${HB_AGE_NOTE}（状態 ${HB_ACTIVE}/${HB_SUB}、ExecMainStatus=${HB_STATUS}、NRestarts=${HB_NRESTARTS}）。リスナーが回復していない可能性があります。滞留警告はリスナー停止中は発火しないため、この警告が検知経路です。"
+        if [ "$HB_ACTION" = "restart" ]; then
+          HB_MSG="${HB_MSG} ハングと判定し、この滞留につき1回の restart を実行しました。"
+        fi
+        if [ -n "$ALERT_CHANNEL" ] && /home/hatch/hooks/scripts/slack-send-locked.sh --channel "$ALERT_CHANNEL" --workspace muse-board --request-id "listener-heartbeat-$HB_SIG-$HB_NOW_EPOCH" --message "$HB_MSG" >/dev/null 2>&1; then
+          printf '%s %s\n' "$HB_SIG" "$HB_NOW_EPOCH" > "$HB_WARN_STATE"
+        fi
+      fi
+      ;;
+    *)
+      echo "listener heartbeat check cannot verify: $HB_OUT" >&2
+      ;;
+  esac
+fi
 
 # Catch up on messages posted while the listener was down. Best effort:
 # a failure here must not break the watchdog itself.
