@@ -52,7 +52,7 @@ class HeartbeatCheckTest(unittest.TestCase):
             json.dump({"updated_at": ts.isoformat()}, f)
 
     def run_check(self, active="active", sub="running", start_age_secs=3600,
-                  stub_fail="0"):
+                  stub_fail="0", n_restarts="0"):
         # start_age_secs: how long ago the main process started.
         start_us = int((100000 - start_age_secs) * 1_000_000)
         env = dict(
@@ -64,7 +64,8 @@ class HeartbeatCheckTest(unittest.TestCase):
             BOOT_ID_PATH=self.boot_id,
             NOW_EPOCH=str(NOW),
             STUB_ACTIVE=active, STUB_SUB=sub,
-            STUB_START_US=str(start_us), STUB_FAIL=stub_fail)
+            STUB_START_US=str(start_us), STUB_FAIL=stub_fail,
+            STUB_NRESTARTS=n_restarts)
         r = subprocess.run(["python3", CHECK_PATH], env=env,
                            capture_output=True, text=True)
         return r.returncode, json.loads(r.stdout)
@@ -111,6 +112,20 @@ class HeartbeatCheckTest(unittest.TestCase):
     def test_stale_but_just_started_is_grace(self):
         self.write_heartbeat(600)
         code, out = self.run_check(start_age_secs=30)
+        self.assertEqual((code, out["action"]), (0, "grace"))
+
+    def test_crash_loop_not_hidden_by_start_grace(self):
+        # auto-restart loop: start timestamp keeps refreshing, so a
+        # naive "just started" grace would suppress the warning forever.
+        self.write_heartbeat(600)
+        code, out = self.run_check(active="activating", sub="auto-restart",
+                                   start_age_secs=5, n_restarts="42")
+        self.assertEqual((code, out["action"]), (1, "warn"))
+
+    def test_first_activation_after_boot_is_grace(self):
+        self.write_heartbeat(600)
+        code, out = self.run_check(active="activating", sub="start",
+                                   start_age_secs=5, n_restarts="0")
         self.assertEqual((code, out["action"]), (0, "grace"))
 
     def test_missing_heartbeat_warns(self):

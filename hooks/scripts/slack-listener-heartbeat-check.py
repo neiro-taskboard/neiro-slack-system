@@ -142,8 +142,18 @@ def main():
     if age is not None and age <= STALE_SECS:
         return emit("ok", 0, **fields)
 
+    # 起動直後の猶予は、heartbeat を書く前の正常な起動を誤報しない
+    # ため。ただし activating/auto-restart のクラッシュループでは
+    # 開始時刻が再起動のたびに更新され続けるため、猶予をそのまま
+    # 効かせると警告が永遠に出ない（候補37の実例そのもの）。
+    # 猶予は active/running、または自動再起動がまだ0回の
+    # activating（boot直後の初回起動）に限る。
     svc_age = service_age_secs(state)
-    if svc_age is not None and svc_age < GRACE_SECS:
+    grace_eligible = (
+        (fields["active_state"] == "active" and fields["sub_state"] == "running")
+        or (fields["active_state"] == "activating"
+            and (fields["n_restarts"] or "0") == "0"))
+    if grace_eligible and svc_age is not None and svc_age < GRACE_SECS:
         return emit("grace", 0, service_age_secs=svc_age, **fields)
 
     if fields["active_state"] == "active" and fields["sub_state"] == "running":
