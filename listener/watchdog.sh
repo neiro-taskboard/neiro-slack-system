@@ -349,16 +349,17 @@ fi
 #     基準）はリスナー停止中に発火しないため、heartbeat age が
 #     唯一の検知経路になる。警告は API 経由（slack-send-locked.sh）
 #     なのでリスナー停止中でも出せる。
-#   - 重複抑止は最古未処理警告と同じエピソード単位クールダウン
-#     （署名＝heartbeat 時刻＋状態、3600秒、送信成功時のみ記録、
-#     回復で消去）。継続中は1時間ごとのリマインドになる。
+#   - 重複抑止はエピソード単位クールダウン（送信成功時のみ記録、
+#     回復で消去）。最古未処理警告と違い、同一署名でも3600秒で
+#     リマインドし、全ワークスペース切断への格上げ（署名変化）は
+#     クールダウンを待たず即時警告する。
 #   - cannot_verify / 読めないときは警告も状態消去もしない。
 HB_CHECK="/home/hatch/workspace/neiro-slack-system/hooks/scripts/slack-listener-heartbeat-check.py"
 HB_WARN_STATE="/home/hatch/hooks/state/listener-heartbeat-warning.state"
 if [ -x "$HB_CHECK" ]; then
   HB_OUT="$("$HB_CHECK" 2>/dev/null)"
-  HB_FIELDS="$(printf '%s' "$HB_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("|".join(str(d.get(k) or "") for k in ("action","active_state","sub_state","exec_main_status","n_restarts","heartbeat_updated_at","heartbeat_age_secs","reason","disconnected_workspaces","disconnected_since_epoch","disconnected_secs")))' 2>/dev/null)"
-  IFS='|' read -r HB_ACTION HB_ACTIVE HB_SUB HB_STATUS HB_NRESTARTS HB_UPDATED HB_AGE HB_REASON HB_DISC_WS HB_DISC_SINCE HB_DISC_SECS <<< "$HB_FIELDS"
+  HB_FIELDS="$(printf '%s' "$HB_OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("|".join(str(d.get(k) or "") for k in ("action","active_state","sub_state","exec_main_status","n_restarts","heartbeat_updated_at","heartbeat_age_secs","reason","disconnected_workspaces","disconnected_since_epoch","disconnected_secs","disconnected_all")))' 2>/dev/null)"
+  IFS='|' read -r HB_ACTION HB_ACTIVE HB_SUB HB_STATUS HB_NRESTARTS HB_UPDATED HB_AGE HB_REASON HB_DISC_WS HB_DISC_SINCE HB_DISC_SECS HB_DISC_ALL <<< "$HB_FIELDS"
   case "$HB_ACTION" in
     ok|grace)
       rm -f "$HB_WARN_STATE"
@@ -377,7 +378,16 @@ if [ -x "$HB_CHECK" ]; then
         HB_SIG="$(printf '%s|%s|%s' "$HB_UPDATED" "$HB_ACTIVE" "$HB_SUB" | md5sum | cut -d' ' -f1)"
       fi
       HB_NOW_EPOCH="$(date +%s)"
-      HB_SEND="$("$OLDEST_COOLDOWN_CHECK" "$HB_SIG" "$HB_WARN_STATE" "$HB_NOW_EPOCH" 2>/dev/null || echo 1)"
+      # リマインド3600秒（同一署名でも1時間で再警告。最古未処理警告の
+      # 既定は同一署名で永遠に無音なので、heartbeat 側だけ明示する）と、
+      # 全ワークスペース切断への格上げ即時（署名が変わったときだけ。
+      # 片方だけ→全切断が次のリマインドまで隠れないように。
+      # 2026-12-21、Yanayana さんの確認で判明）。
+      HB_ESCALATE=0
+      if [ "$HB_REASON" = "fresh-but-disconnected" ] && [ "$HB_DISC_ALL" = "1" ]; then
+        HB_ESCALATE=1
+      fi
+      HB_SEND="$("$OLDEST_COOLDOWN_CHECK" "$HB_SIG" "$HB_WARN_STATE" "$HB_NOW_EPOCH" 3600 "$HB_ESCALATE" 2>/dev/null || echo 1)"
       if [ "$HB_SEND" = "1" ]; then
         if [ "${HB_AGE:-0}" -ge 0 ] 2>/dev/null; then
           HB_AGE_NOTE="heartbeat age ${HB_AGE}秒"

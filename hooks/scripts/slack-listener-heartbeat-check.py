@@ -212,6 +212,12 @@ def main():
         # so recovery is fresh AND connected, not fresh alone.
         since, duration = disconnected_episode(disconnected)
         fields["disconnected_workspaces"] = ",".join(disconnected)
+        # 全ワークスペース切断かどうか。片方だけ→全切断への格上げは
+        # 呼び出し側がクールダウンを待たず警告するために使う
+        # （2026-12-21、Yanayana さんの確認）。workspaces が空なら
+        # disconnected も空でここには来ない。
+        fields["disconnected_all"] = (
+            1 if len(disconnected) == len(workspaces) else 0)
         fields["disconnected_since_epoch"] = since
         fields["disconnected_secs"] = duration
         if duration > DISCONNECTED_SECS:

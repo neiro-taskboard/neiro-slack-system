@@ -151,6 +151,16 @@ class HeartbeatCheckTest(unittest.TestCase):
         self.assertEqual(out["reason"], "fresh-but-disconnected")
         self.assertEqual(out["disconnected_workspaces"], "T2")
         self.assertEqual(out["disconnected_since_epoch"], NOW)
+        self.assertEqual(out["disconnected_all"], 0)
+
+    def test_fresh_all_disconnected_flag(self):
+        ws = {"T1": "disconnected", "T2": "disconnected"}
+        self.write_heartbeat(20, workspaces=ws)
+        self.run_check()
+        self.write_heartbeat(20, workspaces=ws, now=NOW + 300)
+        code, out = self.run_check(now=NOW + 300)
+        self.assertEqual((code, out["action"]), (1, "warn"))
+        self.assertEqual(out["disconnected_all"], 1)
 
     def test_reconnect_clears_disconnected_episode(self):
         ws = {"T1": "disconnected"}

@@ -49,10 +49,14 @@ class OldestWarningCooldownTest(unittest.TestCase):
         with open(self.state, "w", encoding="utf-8") as f:
             f.write(content)
 
-    def run_check(self, sig, now=NOW):
+    def run_check(self, sig, now=NOW, remind=None, escalate=None):
+        args = ["bash", CHECK_PATH, sig, self.state, str(now)]
+        if remind is not None:
+            args.append(str(remind))
+        if escalate is not None:
+            args.append(str(escalate))
         proc = subprocess.run(
-            ["bash", CHECK_PATH, sig, self.state, str(now)],
-            capture_output=True, text=True, timeout=30)
+            args, capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0)
         return proc.stdout.strip()
 
@@ -113,6 +117,32 @@ class OldestWarningCooldownTest(unittest.TestCase):
     def test_leading_zero_epoch_different_signature_sends(self):
         self.write_state(f"{SIG_A} 08\n")
         self.assertEqual(self.run_check(SIG_B), "1")
+
+    # 12. REMIND_SECS: same signature re-warns once the reminder
+    # interval has passed (heartbeat warnings; without this the
+    # "1h reminder" never fires for an unchanged episode).
+    def test_remind_same_signature_after_interval_sends(self):
+        self.write_state(f"{SIG_A} {NOW - 3600}\n")
+        self.assertEqual(self.run_check(SIG_A, remind=3600), "1")
+
+    # 13. REMIND_SECS: same signature inside the interval -> no send.
+    def test_remind_same_signature_within_interval_no_send(self):
+        self.write_state(f"{SIG_A} {NOW - 3599}\n")
+        self.assertEqual(self.run_check(SIG_A, remind=3600), "0")
+
+    # 14. ESCALATE=1: a changed signature (partial -> all workspaces
+    # disconnected) sends immediately, inside the 3600s cooldown.
+    def test_escalate_changed_signature_sends_immediately(self):
+        self.write_state(f"{SIG_A} {NOW - 60}\n")
+        self.assertEqual(
+            self.run_check(SIG_B, remind=3600, escalate=1), "1")
+
+    # 15. ESCALATE=1 with the same signature (already warned as
+    # all-disconnected) does not re-send inside the interval.
+    def test_escalate_same_signature_no_immediate_resend(self):
+        self.write_state(f"{SIG_A} {NOW - 60}\n")
+        self.assertEqual(
+            self.run_check(SIG_A, remind=3600, escalate=1), "0")
 
 
 if __name__ == "__main__":
