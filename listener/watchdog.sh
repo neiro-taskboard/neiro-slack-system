@@ -57,6 +57,27 @@ UNIT_SRC="/home/hatch/workspace/slack-listener/slack-listener.service"
 UNIT_DST="/etc/systemd/system/slack-listener.service"
 SERVICE="slack-listener.service"
 
+# ユニット設置の原子置換（2026-12-23、候補38で持ち帰った穴の1つ）。
+# cp で設置先を直接上書きすると、書き込み途中の部分的なユニットを
+# 外部起動が掴み得る。設置先と同じディレクトリに一時ファイルを作って
+# 書き切ってから mv（rename）で置き換えれば、設置先は常に旧版か
+# 新版のどちらか完全な形でしか見えない。失敗時は一時ファイルを
+# 片付け、設置先には触れない。cp -p で設置元のモードを引き継ぐ。
+# BEGIN install_unit_atomic (extracted by test_watchdog_unit_install.py)
+install_unit_atomic() {
+  local src="$1" dst="$2" tmp
+  tmp="$(mktemp "$(dirname "$dst")/.$(basename "$dst").tmp.XXXXXX")" || return 1
+  if ! cp -p "$src" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$dst"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+# END install_unit_atomic
+
 # Yanayana's finding (2026-11-13): after a VM restart timers.target itself
 # can stay inactive, so enabled timers never fire. Our watchdog runs on a
 # 5-minute scheduled job rather than a systemd timer, so it is not directly
@@ -79,7 +100,7 @@ if [ ! -f "$UNIT_DST" ] || ! cmp -s "$UNIT_SRC" "$UNIT_DST"; then
   ATTEMPT=1
   BACKOFF=1
   while [ "$ATTEMPT" -le 3 ]; do
-    if cp "$UNIT_SRC" "$UNIT_DST" && systemctl daemon-reload; then
+    if install_unit_atomic "$UNIT_SRC" "$UNIT_DST" && systemctl daemon-reload; then
       UNIT_CHANGED=1
       echo "unit reinstalled (attempt $ATTEMPT)"
       break
@@ -155,7 +176,7 @@ for AJ_UNIT in slack-auto-join.service slack-auto-join.timer; do
   AJ_SRC="/home/hatch/workspace/slack-listener/$AJ_UNIT"
   AJ_DST="/etc/systemd/system/$AJ_UNIT"
   if [ ! -f "$AJ_DST" ] || ! cmp -s "$AJ_SRC" "$AJ_DST"; then
-    if cp "$AJ_SRC" "$AJ_DST"; then
+    if install_unit_atomic "$AJ_SRC" "$AJ_DST"; then
       AJ_CHANGED=1
       echo "auto-join unit reinstalled: $AJ_UNIT"
     else
@@ -185,7 +206,7 @@ for SC_UNIT in slack-sync-check.service slack-sync-check.timer; do
   SC_SRC="/home/hatch/workspace/slack-listener/$SC_UNIT"
   SC_DST="/etc/systemd/system/$SC_UNIT"
   if [ ! -f "$SC_DST" ] || ! cmp -s "$SC_SRC" "$SC_DST"; then
-    if cp "$SC_SRC" "$SC_DST"; then
+    if install_unit_atomic "$SC_SRC" "$SC_DST"; then
       SC_CHANGED=1
       echo "sync-check unit reinstalled: $SC_UNIT"
     else
