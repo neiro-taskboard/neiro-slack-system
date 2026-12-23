@@ -85,6 +85,35 @@ def append_event(config, event):
     append_events(config["inbox_path"], [event])
 
 
+HEARTBEAT_INTERVAL_SECS = 30
+# Poll the real socket state this often so a connect/reconnect is
+# written to the heartbeat within a couple of seconds (state change),
+# instead of waiting for the next 30s heartbeat tick.
+STATE_POLL_SECS = 2
+
+
+def workspace_states(clients):
+    """Derive each workspace's state from the socket itself.
+
+    The only source of truth is client.is_connected(): never claim
+    "connected" just because a connect thread was started (that was
+    the old behaviour -- a heartbeat that lied in the optimistic
+    direction until the next 30s tick corrected it).
+    """
+    return {
+        ws["workspace_id"]: (
+            "connected" if client.is_connected() else "disconnected"
+        )
+        for ws, client in clients
+    }
+
+
+def heartbeat_due(previous, current, secs_since_write,
+                  interval=HEARTBEAT_INTERVAL_SECS):
+    """Write on any state change, otherwise every interval seconds."""
+    return current != previous or secs_since_write >= interval
+
+
 def write_heartbeat(config, status):
     hb = {
         "status": status,
@@ -288,22 +317,29 @@ def main():
         )
         t.start()
         threads.append(t)
-        status["workspaces"][ws["workspace_id"]] = "connected"
+        # Stay "connecting" until the socket actually connects; the
+        # loop below promotes it from is_connected(), not from the
+        # thread having been started.
         log.info("connecting %s ...", ws["workspace_name"])
 
     write_heartbeat(config, status)
+    last_written = dict(status["workspaces"])
+    last_write_at = time.monotonic()
 
     # Heartbeat loop: refresh the heartbeat file so a watcher can tell
-    # the listener is alive. Reconnect is handled by the SDK.
+    # the listener is alive. Poll the socket state every
+    # STATE_POLL_SECS and write immediately on a change (connect,
+    # disconnect, reconnect); otherwise write every
+    # HEARTBEAT_INTERVAL_SECS. Reconnect is handled by the SDK.
     while True:
-        time.sleep(30)
-        alive = {}
-        for ws, client in clients:
-            alive[ws["workspace_id"]] = (
-                "connected" if client.is_connected() else "disconnected"
-            )
-        status["workspaces"] = alive
-        write_heartbeat(config, status)
+        time.sleep(STATE_POLL_SECS)
+        current = workspace_states(clients)
+        status["workspaces"] = current
+        now = time.monotonic()
+        if heartbeat_due(last_written, current, now - last_write_at):
+            write_heartbeat(config, status)
+            last_written = dict(current)
+            last_write_at = now
 
 
 if __name__ == "__main__":
