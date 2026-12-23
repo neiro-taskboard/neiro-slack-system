@@ -523,6 +523,7 @@ def main():
     joined = 0
     seeded = 0
     checked = 0
+    failed_workspaces = 0
     joined_keys, removed_keys, state_status = load_join_state(STATE_PATH)
     if state_status == "unusable":
         # Fail closed: an empty state would forget every removal
@@ -550,6 +551,10 @@ def main():
             ]
         )
         if not data:
+            # Counted in the done summary (candidate 39 discussion,
+            # 2026-12-23): without it a workspace whose list call
+            # failed is indistinguishable from one with no channels.
+            failed_workspaces += 1
             continue
         wid = ws.get("workspace_id", "")
         joined_keys, removed_keys = update_join_state(
@@ -623,7 +628,8 @@ def main():
                         own_ids, seen, domains, thread_counts, inbox_path,
                         dry=True)
     log(f"done: checked {checked} channels, joined {joined}, "
-        f"seeded {seeded} messages"
+        f"seeded {seeded} messages, "
+        f"failed_workspaces {failed_workspaces}"
         + (" (dry run)" if DRY_RUN else ""))
     return 0
 
