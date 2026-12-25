@@ -365,7 +365,8 @@ fi
 # （watchdog.sh 本体は systemd・Slack・backfill を触るため直接
 # テストできない、監査 中-7 と同じ形）。ここでは:
 #   - action=restart（active/running なのに heartbeat 滞留＝ハング、
-#     同じ滞留につき1回だけ判定側が指示）なら restart を実行する。
+#     または fresh だが disconnected が240秒超。どちらも同じ
+#     エピソードにつき1回だけ判定側が指示）なら restart を実行する。
 #   - action=warn/restart なら Slack へ警告する。滞留警告（PENDING
 #     基準）はリスナー停止中に発火しないため、heartbeat age が
 #     唯一の検知経路になる。警告は API 経由（slack-send-locked.sh）
@@ -388,7 +389,7 @@ if [ -x "$HB_CHECK" ]; then
     restart|warn)
       if [ "$HB_ACTION" = "restart" ]; then
         systemctl restart "$SERVICE" 2>/dev/null || true
-        echo "listener heartbeat stale while running; restarted once for this episode"
+        echo "listener heartbeat check ($HB_REASON); restarted once for this episode"
       fi
       # fresh-but-disconnected では heartbeat 時刻が30秒ごとに進むため、
       # 署名に時刻を使うと周期ごとに変わって1時間クールダウンを素通り
@@ -416,12 +417,14 @@ if [ -x "$HB_CHECK" ]; then
           HB_AGE_NOTE="heartbeat が読めません"
         fi
         if [ "$HB_REASON" = "fresh-but-disconnected" ]; then
-          HB_MSG="【リスナーheartbeat】heartbeat は fresh（age ${HB_AGE}秒）ですが、ワークスペース ${HB_DISC_WS} が ${HB_DISC_SECS}秒以上 disconnected のままです（状態 ${HB_ACTIVE}/${HB_SUB}）。プロセスは生きていてもソケットが死んでいる可能性があります。再接続は SDK に任せ restart はしていません。"
+          HB_MSG="【リスナーheartbeat】heartbeat は fresh（age ${HB_AGE}秒）ですが、ワークスペース ${HB_DISC_WS} が ${HB_DISC_SECS}秒以上 disconnected のままです（状態 ${HB_ACTIVE}/${HB_SUB}）。プロセスは生きていてもソケットが死んでいる可能性があります。"
         else
           HB_MSG="【リスナーheartbeat】${HB_AGE_NOTE}（状態 ${HB_ACTIVE}/${HB_SUB}、ExecMainStatus=${HB_STATUS}、NRestarts=${HB_NRESTARTS}）。リスナーが回復していない可能性があります。滞留警告はリスナー停止中は発火しないため、この警告が検知経路です。"
         fi
         if [ "$HB_ACTION" = "restart" ]; then
-          HB_MSG="${HB_MSG} ハングと判定し、この滞留につき1回の restart を実行しました。"
+          HB_MSG="${HB_MSG} このエピソードにつき1回の restart を実行しました。"
+        elif [ "$HB_REASON" = "fresh-but-disconnected" ]; then
+          HB_MSG="${HB_MSG} このエピソードでは restart 済み（または実行条件外）のため、重ね打ちはしていません。"
         fi
         if [ -n "$ALERT_CHANNEL" ] && /home/hatch/hooks/scripts/slack-send-locked.sh --channel "$ALERT_CHANNEL" --workspace muse-board --request-id "listener-heartbeat-$HB_SIG-$HB_NOW_EPOCH" --message "$HB_MSG" >/dev/null 2>&1; then
           printf '%s %s\n' "$HB_SIG" "$HB_NOW_EPOCH" > "$HB_WARN_STATE"

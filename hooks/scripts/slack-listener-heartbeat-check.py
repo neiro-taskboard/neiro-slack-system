@@ -20,8 +20,12 @@ watchdog が heartbeat stale で restart を打っても、リスナーが起動
     heartbeat を書き続けているのにソケットだけ死んでいる状態で、
     age だけでは見えない（2026-12-21、Yanayana さんの確認で判明）。
     初回観測時刻を状態ファイルに記録し、DISCONNECTED_SECS
-    （既定240秒）を超えて続いたら warn のみ（再接続は SDK に任せ、
-    restart は重ねない）。閾値以内は grace。
+    （既定240秒）を超えて続いたら、active/running のときは同じ
+    切断エピソードにつき1回だけ restart を指示し、2回目以降は
+    warn のみ（2026-12-26、Yama さんの指摘で変更。当初は再接続を
+    SDK に任せ warn のみだったが、接続スレッド自体が例外で死ぬと
+    SDK の再接続自体が起きず、65分 disconnected のままだった実例
+    が出たため）。閾値以内は grace。
   - age > STALE_SECS かつサービス起動直後（GRACE_SECS 以内）: grace
     （起動直後は heartbeat がまだ書かれていないことがある）
   - age > STALE_SECS かつ active/running: ハング。同じ stale な
@@ -41,8 +45,8 @@ watchdog が heartbeat stale で restart を打っても、リスナーが起動
 
 環境変数（テスト用）: HEARTBEAT_PATH、SYSTEMCTL、SERVICE、
 HEARTBEAT_STALE_SECS、HEARTBEAT_GRACE_SECS、RESTART_STATE_PATH、
-DISCONNECTED_STATE_PATH、HEARTBEAT_DISCONNECTED_SECS、
-BOOT_ID_PATH、UPTIME_PATH、NOW_EPOCH。
+DISCONNECTED_STATE_PATH、DISCONNECTED_RESTART_STATE_PATH、
+HEARTBEAT_DISCONNECTED_SECS、BOOT_ID_PATH、UPTIME_PATH、NOW_EPOCH。
 """
 import json
 import os
@@ -63,6 +67,9 @@ RESTART_STATE_PATH = os.environ.get(
 DISCONNECTED_STATE_PATH = os.environ.get(
     "DISCONNECTED_STATE_PATH",
     os.path.expanduser("~/hooks/state/listener-disconnected.state"))
+DISCONNECTED_RESTART_STATE_PATH = os.environ.get(
+    "DISCONNECTED_RESTART_STATE_PATH",
+    os.path.expanduser("~/hooks/state/listener-disconnected-restart.state"))
 DISCONNECTED_SECS = int(os.environ.get("HEARTBEAT_DISCONNECTED_SECS", "240"))
 BOOT_ID_PATH = os.environ.get("BOOT_ID_PATH", "/proc/sys/kernel/random/boot_id")
 UPTIME_PATH = os.environ.get("UPTIME_PATH", "/proc/uptime")
@@ -221,7 +228,47 @@ def main():
         fields["disconnected_since_epoch"] = since
         fields["disconnected_secs"] = duration
         if duration > DISCONNECTED_SECS:
-            return emit("warn", 1, reason="fresh-but-disconnected",
+            # Restart once per disconnected episode (same shape as the
+            # hang restart below): a dead connect thread never
+            # reconnects on its own, so warn-only leaves it dead until
+            # a human notices. If the restart does not recover it,
+            # warn only -- do not loop restarts against e.g. a revoked
+            # token. Only while active/running; activating/failed is
+            # systemd's restart loop to manage, not ours to stack on.
+            # reason stays fresh-but-disconnected in every sub-case so
+            # the caller's warning signature (episode start +
+            # workspaces) stays fixed across restart -> warn.
+            if not (fields["active_state"] == "active"
+                    and fields["sub_state"] == "running"):
+                fields["disconnected_restart"] = "not-running"
+                return emit("warn", 1, reason="fresh-but-disconnected",
+                            **fields)
+            episode = f"{boot_id()}:disconnected:{since}"
+            try:
+                with open(DISCONNECTED_RESTART_STATE_PATH,
+                          encoding="utf-8") as f:
+                    already = f.read().strip()
+            except Exception:
+                already = ""
+            if already == episode:
+                fields["disconnected_restart"] = "already"
+                return emit("warn", 1, reason="fresh-but-disconnected",
+                            **fields)
+            try:
+                os.makedirs(
+                    os.path.dirname(DISCONNECTED_RESTART_STATE_PATH),
+                    exist_ok=True)
+                with open(DISCONNECTED_RESTART_STATE_PATH, "w",
+                          encoding="utf-8") as f:
+                    f.write(episode + "\n")
+            except Exception:
+                # If we cannot record the suppression, do not restart:
+                # an unrecorded restart could repeat every cycle.
+                fields["disconnected_restart"] = "state-unwritable"
+                return emit("warn", 1, reason="fresh-but-disconnected",
+                            **fields)
+            fields["disconnected_restart"] = "once"
+            return emit("restart", 1, reason="fresh-but-disconnected",
                         **fields)
         return emit("grace", 0, reason="disconnected-within-threshold",
                     **fields)

@@ -40,6 +40,8 @@ class HeartbeatCheckTest(unittest.TestCase):
         self.heartbeat = os.path.join(self.tmp, "heartbeat.json")
         self.state = os.path.join(self.tmp, "restart.state")
         self.disc_state = os.path.join(self.tmp, "disconnected.state")
+        self.disc_restart_state = os.path.join(
+            self.tmp, "disconnected-restart.state")
         self.uptime = os.path.join(self.tmp, "uptime")
         with open(self.uptime, "w", encoding="utf-8") as f:
             f.write("100000.00 90000.00\n")  # boot 100000s ago
@@ -65,6 +67,7 @@ class HeartbeatCheckTest(unittest.TestCase):
             HEARTBEAT_PATH=self.heartbeat,
             RESTART_STATE_PATH=self.state,
             DISCONNECTED_STATE_PATH=self.disc_state,
+            DISCONNECTED_RESTART_STATE_PATH=self.disc_restart_state,
             UPTIME_PATH=self.uptime,
             BOOT_ID_PATH=self.boot_id,
             NOW_EPOCH=str(now),
@@ -138,20 +141,39 @@ class HeartbeatCheckTest(unittest.TestCase):
         self.assertEqual((code, out["action"]), (1, "warn"))
         self.assertEqual(out["heartbeat_age_secs"], -1)
 
-    def test_fresh_but_disconnected_warns_after_threshold(self):
+    def test_fresh_but_disconnected_restarts_once_then_warns(self):
         ws = {"T1": "connected", "T2": "disconnected"}
         self.write_heartbeat(20, workspaces=ws)
         code, out = self.run_check()
         self.assertEqual((code, out["action"]), (0, "grace"))
         # Still disconnected 300s later (heartbeat kept advancing):
-        # age alone would say ok, fresh+connected says warn.
+        # age alone would say ok; fresh+connected restarts once per
+        # episode (a dead connect thread never reconnects itself).
         self.write_heartbeat(20, workspaces=ws, now=NOW + 300)
         code, out = self.run_check(now=NOW + 300)
-        self.assertEqual((code, out["action"]), (1, "warn"))
+        self.assertEqual((code, out["action"]), (1, "restart"))
         self.assertEqual(out["reason"], "fresh-but-disconnected")
+        self.assertEqual(out["disconnected_restart"], "once")
         self.assertEqual(out["disconnected_workspaces"], "T2")
         self.assertEqual(out["disconnected_since_epoch"], NOW)
         self.assertEqual(out["disconnected_all"], 0)
+        # Same episode again: restart did not recover -> warn only,
+        # same reason so the warning signature stays fixed.
+        self.write_heartbeat(20, workspaces=ws, now=NOW + 600)
+        code, out = self.run_check(now=NOW + 600)
+        self.assertEqual((code, out["action"]), (1, "warn"))
+        self.assertEqual(out["reason"], "fresh-but-disconnected")
+        self.assertEqual(out["disconnected_restart"], "already")
+
+    def test_fresh_disconnected_not_running_warns_without_restart(self):
+        ws = {"T1": "disconnected"}
+        self.write_heartbeat(20, workspaces=ws)
+        self.run_check()
+        self.write_heartbeat(20, workspaces=ws, now=NOW + 300)
+        code, out = self.run_check(active="activating",
+                                   sub="auto-restart", now=NOW + 300)
+        self.assertEqual((code, out["action"]), (1, "warn"))
+        self.assertEqual(out["disconnected_restart"], "not-running")
 
     def test_fresh_all_disconnected_flag(self):
         ws = {"T1": "disconnected", "T2": "disconnected"}
@@ -159,7 +181,7 @@ class HeartbeatCheckTest(unittest.TestCase):
         self.run_check()
         self.write_heartbeat(20, workspaces=ws, now=NOW + 300)
         code, out = self.run_check(now=NOW + 300)
-        self.assertEqual((code, out["action"]), (1, "warn"))
+        self.assertEqual((code, out["action"]), (1, "restart"))
         self.assertEqual(out["disconnected_all"], 1)
 
     def test_reconnect_clears_disconnected_episode(self):
@@ -175,6 +197,10 @@ class HeartbeatCheckTest(unittest.TestCase):
         code, out = self.run_check(now=NOW + 600)
         self.assertEqual(out["action"], "grace")
         self.assertEqual(out["disconnected_since_epoch"], NOW + 600)
+        # The new episode gets its own one restart.
+        self.write_heartbeat(20, workspaces=ws, now=NOW + 900)
+        code, out = self.run_check(now=NOW + 900)
+        self.assertEqual(out["action"], "restart")
 
     def test_fresh_all_connected_ok(self):
         self.write_heartbeat(20, workspaces={"T1": "connected"})
