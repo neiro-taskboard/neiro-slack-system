@@ -124,6 +124,66 @@ def write_heartbeat(config, status):
         json.dump(hb, f, ensure_ascii=False)
 
 
+def record_listener_start(config, now=None):
+    """Append one JSON line recording this start and the gap since the
+    previous heartbeat, to events/listener_starts.jsonl.
+
+    The heartbeat file is overwritten in place, so without this record
+    a restart via timer/systemd/VM replacement leaves no trace of how
+    long the listener was down, and stop counts/durations cannot be
+    aggregated later. Recording only: this changes no heartbeat,
+    backfill or connection behaviour. Best effort -- any failure is
+    logged and swallowed so it can never keep the listener from
+    starting.
+    """
+    try:
+        now = now or datetime.now(timezone.utc)
+        prev = None
+        note = None
+        try:
+            with open(config["heartbeat_path"]) as f:
+                prev = json.load(f).get("updated_at")
+        except FileNotFoundError:
+            note = "no previous heartbeat"
+        except Exception as e:
+            note = f"previous heartbeat unreadable: {e}"
+        gap_secs = None
+        if prev:
+            try:
+                prev_dt = datetime.fromisoformat(prev)
+                if prev_dt.tzinfo is None:
+                    prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+                gap_secs = (now - prev_dt).total_seconds()
+            except Exception as e:
+                note = f"previous heartbeat time unparsable: {e}"
+        elif note is None:
+            note = "no previous heartbeat"
+        rec = {
+            "started_at": now.isoformat(),
+            "prev_heartbeat_at": prev,
+            "gap_secs": gap_secs,
+            "pid": os.getpid(),
+            "invocation_id": os.environ.get("INVOCATION_ID"),
+        }
+        if note:
+            rec["note"] = note
+        inbox_path = config.get("inbox_path") or os.path.join(
+            BASE, "events", "inbox.jsonl"
+        )
+        starts_path = os.path.join(
+            os.path.dirname(inbox_path), "listener_starts.jsonl"
+        )
+        os.makedirs(os.path.dirname(starts_path), exist_ok=True)
+        with open(starts_path, "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        log.info(
+            "listener start recorded (gap since prev heartbeat: %s)",
+            f"{gap_secs:.1f}s" if gap_secs is not None else "unknown",
+        )
+    except Exception:
+        log.exception("recording listener start failed (continuing)")
+
+
 def make_handler(config, ws, bot_user_id, web, im_state=None):
     def resolve_identity(channel):
         """Which identity a DM channel belongs to: "user" or "bot".
@@ -243,6 +303,9 @@ def make_handler(config, ws, bot_user_id, web, im_state=None):
 
 def main():
     config = load_json(CONFIG_PATH)
+    # Record this start (and the gap since the previous heartbeat)
+    # before anything overwrites the heartbeat file.
+    record_listener_start(config)
     store = load_json(SLACKCLI_STORE)
     clients = []
     status = {"workspaces": {}}
